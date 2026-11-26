@@ -115,6 +115,7 @@ class ConfigWindow(QMainWindow):
     selection_changed = pyqtSignal(str, str)
     parameters_changed = pyqtSignal()
     variables_changed = pyqtSignal(str)
+    signal_added = pyqtSignal(str, int, str, list)
 
     def __init__(self):
         super().__init__()
@@ -345,7 +346,7 @@ class ConfigWindow(QMainWindow):
         self.can_tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.can_tree.setUniformRowHeights(True)
         card.body.addWidget(self.can_tree)
-        self.signal_layout(content, card, [("message", "Message variables"), ("signal", "Signal variables")])
+        self.signal_layout(content, card, self.can_tree, [("message", "Message variables"), ("signal", "Signal variables")])
 
     def xcp_page(self, content):
         card = Card("Signal tree", "tree")
@@ -367,7 +368,7 @@ class ConfigWindow(QMainWindow):
         self.xcp_tree.setModel(self.xcp_filter)
         self.xcp_search.textChanged.connect(self.filter_xcp)
         card.body.addWidget(self.xcp_tree)
-        self.signal_layout(content, card, [("xcp_signal", "Signal variables")])
+        self.signal_layout(content, card, self.xcp_tree, [("xcp_signal", "Signal variables")])
 
     def filter_xcp(self, text):
         query = text.strip()
@@ -377,7 +378,7 @@ class ConfigWindow(QMainWindow):
         else:
             self.xcp_tree.expandToDepth(0)
 
-    def signal_layout(self, content, tree_card, variables):
+    def signal_layout(self, content, tree_card, tree, variables):
         split = QSplitter(Qt.Orientation.Horizontal)
         split.setHandleWidth(12)
         split.setChildrenCollapsible(False)
@@ -386,26 +387,91 @@ class ConfigWindow(QMainWindow):
         column = QVBoxLayout(lists)
         column.setContentsMargins(0, 0, 0, 0)
         column.setSpacing(12)
+        assign = QPushButton("Add to variable")
+        assign.setObjectName("primaryButton")
+        assign.setToolTip("Select a signal in the tree and one named variable on the right.")
+        assign.setEnabled(False)
+
+        def selection():
+            sources = tree.selectionModel().selectedRows(0)
+            if len(sources) != 1 or not sources[0].data(Qt.ItemDataRole.UserRole):
+                return None
+            for key, _ in variables:
+                view = self.variables[key]
+                rows = view.selectionModel().selectedRows()
+                if len(rows) == 1:
+                    item = view.item(rows[0].row(), 0)
+                    if item is not None and item.text().strip():
+                        return key, item, sources[0]
+            return None
+
+        def refresh(*_):
+            assign.setEnabled(selection() is not None)
+
+        def target_selected(key):
+            if self.variables[key].selectionModel().hasSelection():
+                for other, _ in variables:
+                    if other != key:
+                        self.variables[other].clearSelection()
+            refresh()
+
+        def add_to_target():
+            target = selection()
+            if target is None:
+                return
+            key, item, index = target
+            path = []
+            while index.isValid():
+                path.append(index.data())
+                if tree is self.can_tree and not index.parent().isValid():
+                    path.append(index.siblingAtColumn(1).data())
+                index = index.parent()
+            path.reverse()
+            role = Qt.ItemDataRole.UserRole
+            bindings = item.data(role) or []
+            name, row = item.text(), item.row()
+            if path in bindings:
+                self.set_status(f"{path[-1]} is already assigned to {name}.")
+                return
+            bindings.append(path)
+            view = self.variables[key]
+            prior = view.blockSignals(True)
+            try:
+                item.setData(role, bindings)
+                item.setToolTip("\n".join(" / ".join(parts) for parts in bindings))
+                item.setIcon(icon("link"))
+            finally:
+                view.blockSignals(prior)
+            self.set_status(f"Added {path[-1]} to {name}.")
+            self.signal_added.emit(key, row, name, path)
+            self.variables_changed.emit(key)
+
+        assign.clicked.connect(add_to_target)
         for key, title in variables:
             card = Card(title, "layers" if key == "message" else "wave")
             view = table(["Variable name"])
             self.variables[key] = view
-            add = QPushButton("Add")
+            add = QPushButton("Add row")
             delete = QPushButton("Remove")
             for btn in (add, delete):
                 btn.setObjectName("smallButton")
-                btn.setAccessibleName(f"{btn.text()} {self.variable_label(key)} variable")
+                action = "Add" if btn is add else "Remove"
+                btn.setAccessibleName(f"{action} {self.variable_label(key)} variable")
                 card.head.addWidget(btn)
             delete.setEnabled(False)
             view.itemSelectionChanged.connect(lambda v=view, b=delete: b.setEnabled(bool(v.selectionModel().selectedRows())))
+            view.itemSelectionChanged.connect(lambda k=key: target_selected(k))
+            view.itemChanged.connect(refresh)
             add.clicked.connect(lambda _, k=key: self.add_variable(k))
             delete.clicked.connect(lambda _, k=key: self.delete_variables(k))
             view.itemChanged.connect(lambda _, k=key: self.variables_changed.emit(k))
             card.body.addWidget(view)
             column.addWidget(card)
+        column.addWidget(assign, 0, Qt.AlignmentFlag.AlignRight)
         split.addWidget(lists)
         split.setSizes([400, 410])
         content.addWidget(split, 1)
+        tree.selectionModel().selectionChanged.connect(refresh)
 
     @staticmethod
     def variable_label(key):
@@ -482,7 +548,9 @@ class ConfigWindow(QMainWindow):
             insert_at += 1
             for message, signals in messages.items():
                 node = QTreeWidgetItem(parent, [message])
-                node.addChildren([QTreeWidgetItem([signal]) for signal in signals])
+                for signal in signals:
+                    leaf = QTreeWidgetItem(node, [signal])
+                    leaf.setData(0, Qt.ItemDataRole.UserRole, True)
             parent.setExpanded(True)
 
     @pyqtSlot(dict)
@@ -496,7 +564,9 @@ class ConfigWindow(QMainWindow):
                     populate(item, children)
             else:
                 for name in branch:
-                    parent.appendRow(QStandardItem(name))
+                    leaf = QStandardItem(name)
+                    leaf.setData(True, Qt.ItemDataRole.UserRole)
+                    parent.appendRow(leaf)
 
         root = self.xcp_model.invisibleRootItem()
         root.removeRows(0, root.rowCount())
