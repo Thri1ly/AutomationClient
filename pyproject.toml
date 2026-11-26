@@ -1,0 +1,6 @@
+[project]
+name = "automation-client"
+version = "0.1.0"
+description = "Automation test configuration client"
+requires-python = "==3.10.12"
+dependencies = ["PyQt6>=6,<7"]
